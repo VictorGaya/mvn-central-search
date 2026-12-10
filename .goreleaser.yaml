@@ -1,0 +1,53 @@
+version: 2
+
+project_name: mvn-central-search
+
+before:
+  hooks:
+    - go mod tidy
+    - go test ./...
+
+builds:
+  - id: mvn-central-search
+    main: ./cmd/mvn-central-search
+    binary: mvn-central-search
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  use: github
+
+brews:
+  - name: mvn-central-search
+    repository:
+      owner: VictorGaya
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    homepage: https://github.com/VictorGaya/mvn-central-search
+    description: Terminal UI for browsing Maven artifacts
+    license: MIT
+    install: |
+      bin.install "mvn-central-search"
+    test: |
+      system "#{bin}/mvn-central-search", "--version"
