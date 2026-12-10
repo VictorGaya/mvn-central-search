@@ -1,6 +1,6 @@
 module github.com/VictorGaya/mvn-central-search
 
-go 1.27.4
+go 1.27
 
 require (
 	github.com/charmbracelet/bubbles v0.21.1
