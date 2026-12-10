@@ -20,21 +20,26 @@ const (
 	DefaultBaseURL = "https://search.maven.org/solrsearch/select"
 	// DefaultRepositoryURL serves the authoritative maven-metadata.xml files.
 	DefaultRepositoryURL = "https://repo1.maven.org/maven2"
+	// DefaultPluginRepositoryURL serves metadata for plugins that are only
+	// published on the Gradle Plugin Portal.
+	DefaultPluginRepositoryURL = "https://plugins.gradle.org/m2"
 )
 
 // Client queries Maven Central. It is safe for concurrent use.
 type Client struct {
-	BaseURL       string
-	RepositoryURL string
-	HTTP          *http.Client
+	BaseURL             string
+	RepositoryURL       string
+	PluginRepositoryURL string
+	HTTP                *http.Client
 }
 
 // NewClient returns a client with a sane timeout.
 func NewClient() *Client {
 	return &Client{
-		BaseURL:       DefaultBaseURL,
-		RepositoryURL: DefaultRepositoryURL,
-		HTTP:          &http.Client{Timeout: 10 * time.Second},
+		BaseURL:             DefaultBaseURL,
+		RepositoryURL:       DefaultRepositoryURL,
+		PluginRepositoryURL: DefaultPluginRepositoryURL,
+		HTTP:                &http.Client{Timeout: 10 * time.Second},
 	}
 }
 
@@ -90,12 +95,24 @@ func (c *Client) Search(ctx context.Context, query string, start, rows int) (Sea
 }
 
 // Metadata reads maven-metadata.xml, which is newer than the Solr search index.
+// Gradle plugin markers fall back to the plugin portal when they are not on
+// Maven Central.
 func (c *Client) Metadata(ctx context.Context, group, artifact string) (Metadata, error) {
+	meta, err := c.metadataFrom(ctx, c.RepositoryURL, group, artifact)
+	if err != nil && c.PluginRepositoryURL != "" && strings.HasSuffix(artifact, ".gradle.plugin") {
+		if pluginMeta, pluginErr := c.metadataFrom(ctx, c.PluginRepositoryURL, group, artifact); pluginErr == nil {
+			return pluginMeta, nil
+		}
+	}
+	return meta, err
+}
+
+func (c *Client) metadataFrom(ctx context.Context, repositoryURL, group, artifact string) (Metadata, error) {
 	segments := strings.Split(group, ".")
 	for i := range segments {
 		segments[i] = url.PathEscape(segments[i])
 	}
-	endpoint := strings.TrimRight(c.RepositoryURL, "/") + "/" +
+	endpoint := strings.TrimRight(repositoryURL, "/") + "/" +
 		strings.Join(segments, "/") + "/" + url.PathEscape(artifact) + "/maven-metadata.xml"
 
 	body, err := c.get(ctx, endpoint)

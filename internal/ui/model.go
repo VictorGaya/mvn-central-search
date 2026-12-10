@@ -28,7 +28,8 @@ const (
 	viewResults
 	viewDetailLoading
 	viewDetail
-	viewPomPicker
+	viewBuildFileSuggest
+	viewBuildFilePicker
 )
 
 type searchResultMsg struct {
@@ -51,13 +52,13 @@ type latestMsg struct {
 	start  int
 }
 
-type pomMsg struct {
+type buildFileMsg struct {
 	path string
 	deps []maven.Artifact
 	err  error
 }
 
-type pomUpdatedMsg struct {
+type buildFileUpdatedMsg struct {
 	path     string
 	artifact maven.Artifact
 	version  string
@@ -81,16 +82,19 @@ type Model struct {
 	width  int
 	height int
 
-	query      string
-	start      int
-	total      int
-	artifacts  []maven.Artifact
-	cursor     int
-	fromPom    bool
-	pomPath    string
-	startupPom string
-	applying   bool
-	applied    string
+	query        string
+	start        int
+	total        int
+	artifacts    []maven.Artifact
+	cursor       int
+	fromFile     bool
+	buildPath    string
+	startupFile  string
+	applying     bool
+	applied      string
+	suggestions  []string
+	suggestPath  string
+	suggestIndex int
 
 	selected      maven.Artifact
 	versions      []maven.Version
@@ -113,7 +117,7 @@ func New(client *maven.Client, initialQuery string) Model {
 	spin.Spinner = spinner.Dot
 
 	picker := filepicker.New()
-	picker.AllowedTypes = []string{".xml", ".pom"}
+	picker.AllowedTypes = []string{".xml", ".pom", ".gradle", ".kts"}
 	picker.AutoHeight = false
 	if cwd, err := os.Getwd(); err == nil {
 		picker.CurrentDirectory = cwd
@@ -122,17 +126,17 @@ func New(client *maven.Client, initialQuery string) Model {
 	return Model{client: client, input: input, spin: spin, picker: picker, view: viewSearch}
 }
 
-// NewWithPOM builds a model that opens pomPath and lists its dependencies on startup.
-func NewWithPOM(client *maven.Client, initialQuery, pomPath string) Model {
+// NewWithBuildFile builds a model that opens buildPath and lists its dependencies on startup.
+func NewWithBuildFile(client *maven.Client, initialQuery, buildPath string) Model {
 	m := New(client, initialQuery)
-	m.startupPom = pomPath
+	m.startupFile = buildPath
 	return m
 }
 
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
-	if m.startupPom != "" {
-		return m.loadPom(m.startupPom)
+	if m.startupFile != "" {
+		return m.loadBuildFile(m.startupFile)
 	}
 	return nil
 }
@@ -143,21 +147,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.input.Width = clamp(m.width-16, 20, 64)
-		if m.view == viewPomPicker {
+		if m.view == viewBuildFilePicker {
 			var cmd tea.Cmd
 			m.picker, cmd = m.picker.Update(msg)
 			return m, cmd
 		}
 		return m, nil
 
-	case pomMsg:
+	case buildFileMsg:
 		if msg.err != nil {
 			m.err = msg.err
 			return m, nil
 		}
 		m.err = nil
-		m.fromPom = true
-		m.pomPath = msg.path
+		m.fromFile = true
+		m.buildPath = msg.path
 		m.applied = ""
 		m.query = ""
 		m.start = 0
@@ -166,11 +170,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cursor = 0
 		m.view = viewResults
 		if len(msg.deps) == 0 {
-			m.notice = "No dependencies found in this POM"
+			m.notice = "No dependencies found in this build file"
 		}
 		return m, nil
 
-	case pomUpdatedMsg:
+	case buildFileUpdatedMsg:
 		m.applying = false
 		if msg.err != nil {
 			m.err = msg.err
@@ -182,9 +186,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.property != "":
 			m.notice = fmt.Sprintf("Set %s=v%s in %s", msg.property, msg.version, filepath.Base(msg.path))
 		case msg.changed:
-			m.notice = fmt.Sprintf("Set %s to v%s in %s", msg.artifact.Coordinates(), msg.version, filepath.Base(msg.path))
+			m.notice = fmt.Sprintf("Set %s to v%s in %s", msg.artifact.Label(), msg.version, filepath.Base(msg.path))
 		default:
-			m.notice = fmt.Sprintf("%s is already at v%s", msg.artifact.Coordinates(), msg.version)
+			m.notice = fmt.Sprintf("%s is already at v%s", msg.artifact.Label(), msg.version)
 		}
 		for i := range m.artifacts {
 			if m.artifacts[i].Coordinates() == msg.artifact.Coordinates() {
@@ -207,8 +211,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.err = nil
-		m.fromPom = false
-		m.pomPath = ""
+		m.fromFile = false
+		m.buildPath = ""
 		m.applied = ""
 		m.query = msg.query
 		m.start = msg.start
@@ -224,7 +228,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case latestMsg:
 		// The Solr index lags behind the repository; prefer metadata.xml.
-		if !m.fromPom && msg.query == m.query && msg.start == m.start && msg.latest != "" &&
+		if !m.fromFile && msg.query == m.query && msg.start == m.start && msg.latest != "" &&
 			msg.index >= 0 && msg.index < len(m.artifacts) {
 			m.artifacts[msg.index].LatestVersion = msg.latest
 		}
@@ -278,7 +282,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.input, cmd = m.input.Update(msg)
 		return m, cmd
 	}
-	if m.view == viewPomPicker {
+	if m.view == viewBuildFilePicker {
 		var cmd tea.Cmd
 		m.picker, cmd = m.picker.Update(msg)
 		return m, cmd
@@ -308,8 +312,10 @@ func (m Model) View() string {
 		b.WriteString(m.centeredSearchBar())
 		b.WriteString("\n\n")
 		b.WriteString(m.detailView())
-	case viewPomPicker:
-		b.WriteString(m.pomPickerView())
+	case viewBuildFileSuggest:
+		b.WriteString(m.buildFileSuggestView())
+	case viewBuildFilePicker:
+		b.WriteString(m.buildFilePickerView())
 	}
 
 	if m.err != nil {
@@ -333,7 +339,7 @@ func (m Model) landingView() string {
 		"",
 		m.searchBarView(),
 		"",
-		mutedStyle.Render("Type to search · Enter to search · Ctrl+O open pom.xml · Ctrl+C quit"),
+		mutedStyle.Render("Type to search · Enter to search · Ctrl+O open build file · Ctrl+C quit"),
 	)
 	return lipgloss.Place(m.width, max(1, m.height-4), lipgloss.Center, lipgloss.Center, content)
 }
@@ -353,9 +359,29 @@ func (m Model) centeredSearchBar() string {
 	return lipgloss.PlaceHorizontal(m.width, lipgloss.Center, m.searchBarView())
 }
 
-func (m Model) pomPickerView() string {
+func (m Model) buildFileSuggestView() string {
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("Open a Maven POM") + "\n")
+	b.WriteString(titleStyle.Render("Build files found") + "\n")
+	b.WriteString(mutedStyle.Render(ansi.Truncate(m.suggestPath, max(1, m.width-6), "…")) + "\n\n")
+	capacity := clamp(m.height-12, 3, 10)
+	start, end := visibleWindow(m.suggestIndex, len(m.suggestions), capacity)
+	for i := start; i < end; i++ {
+		marker, style := "  ", lipgloss.NewStyle()
+		if i == m.suggestIndex {
+			marker, style = "> ", selectedStyle
+		}
+		b.WriteString(marker + style.Render(filepath.Base(m.suggestions[i])) + "\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(accentStyle.Render("<Enter>") + mutedStyle.Render(" confirm") + " · " +
+		accentStyle.Render("<Esc>") + mutedStyle.Render(" cancel"))
+	box := boxStyle.Padding(1, 2).Render(b.String())
+	return lipgloss.Place(m.width, max(1, m.height-4), lipgloss.Center, lipgloss.Center, box)
+}
+
+func (m Model) buildFilePickerView() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("Open a POM or Gradle build file") + "\n")
 	b.WriteString(mutedStyle.Render(ansi.Truncate(m.picker.CurrentDirectory, max(1, m.width-2), "…")) + "\n\n")
 	b.WriteString(m.picker.View() + "\n")
 	b.WriteString(mutedStyle.Render("Enter select · h/backspace up · Esc back · q quit"))
@@ -364,8 +390,8 @@ func (m Model) pomPickerView() string {
 
 func (m Model) resultsView() string {
 	var b strings.Builder
-	if m.fromPom {
-		path := ansi.Truncate(m.pomPath, max(1, m.width-20), "…")
+	if m.fromFile {
+		path := ansi.Truncate(m.buildPath, max(1, m.width-20), "…")
 		b.WriteString(accentStyle.Render(fmt.Sprintf("Dependencies from %s (%d found)", path, m.total)))
 	} else {
 		b.WriteString(accentStyle.Render(fmt.Sprintf("Results for %q (%d found, newest first)", m.query, m.total)))
@@ -384,7 +410,7 @@ func (m Model) resultsView() string {
 				marker, nameStyle = "> ", selectedStyle
 			}
 			meta := fmt.Sprintf("%d versions  %s", a.VersionCount, a.Packaging)
-			if m.fromPom {
+			if m.fromFile {
 				meta = a.Packaging
 				if a.LatestVersion != "" {
 					meta = "v" + a.LatestVersion + "  " + meta
@@ -397,12 +423,12 @@ func (m Model) resultsView() string {
 					meta += "  updated " + a.Updated.Format("2006-01-02")
 				}
 			}
-			b.WriteString(marker + nameStyle.Render(ansi.Truncate(a.Coordinates(), max(1, m.width-4), "…")) + "\n")
+			b.WriteString(marker + nameStyle.Render(ansi.Truncate(a.Label(), max(1, m.width-4), "…")) + "\n")
 			b.WriteString("  " + mutedStyle.Render(ansi.Truncate(meta, max(1, m.width-4), "…")) + "\n")
 		}
 	}
 
-	if m.fromPom {
+	if m.fromFile {
 		b.WriteString("\n" + mutedStyle.Render("↑/↓ select · Enter details · Esc back · q quit"))
 	} else {
 		page := m.start/pageSize + 1
@@ -418,10 +444,10 @@ func (m Model) detailView() string {
 	version := m.selectedVersion()
 
 	var b strings.Builder
-	b.WriteString(titleStyle.Render(a.Coordinates()))
+	b.WriteString(titleStyle.Render(a.Label()))
 	b.WriteString(" " + accentStyle.Render("v"+version))
-	if m.applied != "" && m.applied == version {
-		b.WriteString(" " + mutedStyle.Render("✓ written to pom.xml"))
+	if m.applied != "" && m.applied == version && m.buildPath != "" {
+		b.WriteString(" " + mutedStyle.Render("✓ written to "+filepath.Base(m.buildPath)))
 	}
 	b.WriteString("\n")
 	b.WriteString(mutedStyle.Render(fmt.Sprintf("%d versions  %s", a.VersionCount, a.Packaging)) + "\n\n")
@@ -456,8 +482,8 @@ func (m Model) detailView() string {
 	}
 
 	hint := "Tab snippet · ↑/↓ version · c copy · o open"
-	if m.fromPom && m.pomPath != "" {
-		hint += " · Ctrl+A set in pom"
+	if m.fromFile && m.buildPath != "" {
+		hint += " · Ctrl+A set in build file"
 	}
 	b.WriteString("\n" + mutedStyle.Render(hint+" · Esc back · q quit"))
 	return b.String()
@@ -472,7 +498,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.view {
 	case viewSearch:
 		if msg.String() == "ctrl+o" {
-			return m.openPomPicker()
+			return m.openBuildFilePicker()
 		}
 		if msg.String() == "enter" {
 			return m.startSearch()
@@ -481,7 +507,28 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.input, cmd = m.input.Update(msg)
 		return *m, cmd
 
-	case viewPomPicker:
+	case viewBuildFileSuggest:
+		switch msg.String() {
+		case "q":
+			return *m, tea.Quit
+		case "esc":
+			return m.openDirectoryPicker()
+		case "j", "down":
+			if m.suggestIndex < len(m.suggestions)-1 {
+				m.suggestIndex++
+			}
+		case "k", "up":
+			if m.suggestIndex > 0 {
+				m.suggestIndex--
+			}
+		case "enter":
+			if len(m.suggestions) > 0 {
+				return *m, m.loadBuildFile(m.suggestions[m.suggestIndex])
+			}
+		}
+		return *m, nil
+
+	case viewBuildFilePicker:
 		switch msg.String() {
 		case "q":
 			return *m, tea.Quit
@@ -493,7 +540,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.picker, cmd = m.picker.Update(msg)
 		if ok, path := m.picker.DidSelectFile(msg); ok {
-			return *m, m.loadPom(path)
+			return *m, m.loadBuildFile(path)
 		}
 		return *m, cmd
 
@@ -502,8 +549,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "q":
 			return *m, tea.Quit
 		case "esc":
-			m.fromPom = false
-			m.pomPath = ""
+			m.fromFile = false
+			m.buildPath = ""
 			m.view = viewSearch
 			return *m, m.input.Focus()
 		case "j", "down":
@@ -523,12 +570,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return *m, tea.Batch(m.loadVersions(), m.spin.Tick)
 			}
 		case "n", "right", "pagedown":
-			if !m.fromPom && m.start+pageSize < m.total {
+			if !m.fromFile && m.start+pageSize < m.total {
 				m.start += pageSize
 				return m.loadPage()
 			}
 		case "p", "left", "pageup":
-			if !m.fromPom && m.start >= pageSize {
+			if !m.fromFile && m.start >= pageSize {
 				m.start -= pageSize
 				return m.loadPage()
 			}
@@ -557,45 +604,87 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "o":
 			return *m, openCmd(artifactURL(m.selected, m.selectedVersion()))
 		case "ctrl+a":
-			if !m.fromPom || m.pomPath == "" {
-				m.notice = "Open a POM to apply versions"
+			if !m.fromFile || m.buildPath == "" {
+				m.notice = "Open a POM or Gradle build file to apply versions"
 				break
 			}
 			if m.applying {
-				m.notice = "Maven is already applying a version"
+				m.notice = "A version update is already running"
 				break
 			}
 			version := m.selectedVersion()
 			m.applying = true
 			m.err = nil
-			m.notice = fmt.Sprintf("Applying v%s to %s…", version, filepath.Base(m.pomPath))
+			m.notice = fmt.Sprintf("Applying v%s to %s…", version, filepath.Base(m.buildPath))
 			return *m, m.applyVersion(version)
 		}
 	}
 	return *m, nil
 }
 
-func (m *Model) openPomPicker() (tea.Model, tea.Cmd) {
-	m.view = viewPomPicker
+func (m *Model) openBuildFilePicker() (tea.Model, tea.Cmd) {
+	m.err = nil
+	m.notice = ""
+
+	dir := m.picker.CurrentDirectory
+	if dir == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			dir = cwd
+		}
+	}
+	if dir != "" {
+		if files := detectBuildFiles(dir); len(files) > 0 {
+			m.view = viewBuildFileSuggest
+			m.suggestions = files
+			m.suggestPath = dir
+			m.suggestIndex = 0
+			return *m, nil
+		}
+	}
+	return m.openDirectoryPicker()
+}
+
+func (m *Model) openDirectoryPicker() (tea.Model, tea.Cmd) {
+	m.view = viewBuildFilePicker
 	m.err = nil
 	m.notice = ""
 	m.picker.SetHeight(clamp(m.height-12, 5, 20))
 	return *m, m.picker.Init()
 }
 
-func (m *Model) loadPom(path string) tea.Cmd {
+// detectBuildFiles lists build files directly inside dir. It is deliberately
+// shallow: multi-module builds are reached through the directory picker.
+func detectBuildFiles(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := strings.ToLower(entry.Name())
+		if name == "pom.xml" || name == "build.gradle" || name == "build.gradle.kts" || strings.HasSuffix(name, ".pom") {
+			files = append(files, filepath.Join(dir, entry.Name()))
+		}
+	}
+	return files
+}
+
+func (m *Model) loadBuildFile(path string) tea.Cmd {
 	return func() tea.Msg {
-		deps, err := maven.ParsePOMFile(path)
-		return pomMsg{path: path, deps: deps, err: err}
+		deps, err := maven.ParseBuildFile(path)
+		return buildFileMsg{path: path, deps: deps, err: err}
 	}
 }
 
 func (m *Model) applyVersion(version string) tea.Cmd {
-	pomPath, artifact := m.pomPath, m.selected
+	buildPath, artifact := m.buildPath, m.selected
 	return func() tea.Msg {
-		update, err := maven.SetDependencyVersion(pomPath, artifact, version)
-		return pomUpdatedMsg{
-			path:     pomPath,
+		update, err := maven.SetBuildFileDependencyVersion(buildPath, artifact, version)
+		return buildFileUpdatedMsg{
+			path:     buildPath,
 			artifact: artifact,
 			version:  version,
 			changed:  update.Changed,
@@ -676,6 +765,9 @@ func openCmd(target string) tea.Cmd {
 }
 
 func artifactURL(a maven.Artifact, version string) string {
+	if a.PluginID != "" {
+		return "https://plugins.gradle.org/plugin/" + a.PluginID + "/" + url.PathEscape(version)
+	}
 	return "https://mvnrepository.com/artifact/" +
 		url.PathEscape(a.GroupID) + "/" +
 		url.PathEscape(a.ArtifactID) + "/" +

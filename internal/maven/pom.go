@@ -7,7 +7,8 @@ import (
 	"strings"
 )
 
-// ParsePOMFile reads a Maven POM and returns its direct dependencies.
+// ParsePOMFile reads a Maven POM and returns its direct dependencies and
+// plugins.
 func ParsePOMFile(path string) ([]Artifact, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -16,7 +17,7 @@ func ParsePOMFile(path string) ([]Artifact, error) {
 	return ParsePOM(data)
 }
 
-// ParsePOM returns the direct dependencies declared in a Maven POM.
+// ParsePOM returns the direct dependencies and plugins declared in a Maven POM.
 func ParsePOM(data []byte) ([]Artifact, error) {
 	var doc pomDocument
 	if err := xml.Unmarshal(data, &doc); err != nil {
@@ -35,7 +36,7 @@ func ParsePOM(data []byte) ([]Artifact, error) {
 	}
 
 	seen := map[string]bool{}
-	artifacts := make([]Artifact, 0, len(doc.Dependencies))
+	artifacts := make([]Artifact, 0, len(doc.Dependencies)+len(doc.Build.Plugins))
 	for _, dep := range doc.Dependencies {
 		groupID, artifactID := resolve(dep.GroupID), resolve(dep.ArtifactID)
 		if groupID == "" || artifactID == "" {
@@ -62,6 +63,36 @@ func ParsePOM(data []byte) ([]Artifact, error) {
 			Repository:    "pom",
 		})
 	}
+
+	managedPlugins := map[string]string{}
+	for _, plugin := range doc.Build.PluginManagement.Plugins {
+		if coords := pomPluginCoordinates(plugin, properties); coords != "" {
+			managedPlugins[coords] = resolve(plugin.Version)
+		}
+	}
+	for _, plugin := range doc.Build.Plugins {
+		groupID, artifactID := pomPluginParts(plugin, properties)
+		if artifactID == "" {
+			continue
+		}
+		pluginVersion := resolve(plugin.Version)
+		if pluginVersion == "" {
+			pluginVersion = managedPlugins[groupID+":"+artifactID]
+		}
+		key := "plugin:" + groupID + ":" + artifactID + ":" + pluginVersion
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		artifacts = append(artifacts, Artifact{
+			GroupID:       groupID,
+			ArtifactID:    artifactID,
+			LatestVersion: pluginVersion,
+			Packaging:     "plugin",
+			Repository:    "pom",
+			Plugin:        true,
+		})
+	}
 	return artifacts, nil
 }
 
@@ -79,6 +110,12 @@ type pomDocument struct {
 	DependencyManagement struct {
 		Dependencies []pomDependency `xml:"dependencies>dependency"`
 	} `xml:"dependencyManagement"`
+	Build struct {
+		Plugins          []pomPlugin `xml:"plugins>plugin"`
+		PluginManagement struct {
+			Plugins []pomPlugin `xml:"plugins>plugin"`
+		} `xml:"pluginManagement"`
+	} `xml:"build"`
 }
 
 type pomDependency struct {
@@ -86,6 +123,30 @@ type pomDependency struct {
 	ArtifactID string `xml:"artifactId"`
 	Version    string `xml:"version"`
 	Type       string `xml:"type"`
+}
+
+type pomPlugin struct {
+	GroupID    string `xml:"groupId"`
+	ArtifactID string `xml:"artifactId"`
+	Version    string `xml:"version"`
+}
+
+// pomPluginParts resolves a plugin's coordinates. Maven defaults the group of a
+// plugin without one to org.apache.maven.plugins.
+func pomPluginParts(plugin pomPlugin, props map[string]string) (string, string) {
+	groupID := resolveProperties(plugin.GroupID, props)
+	if groupID == "" {
+		groupID = "org.apache.maven.plugins"
+	}
+	return groupID, resolveProperties(plugin.ArtifactID, props)
+}
+
+func pomPluginCoordinates(plugin pomPlugin, props map[string]string) string {
+	groupID, artifactID := pomPluginParts(plugin, props)
+	if artifactID == "" {
+		return ""
+	}
+	return groupID + ":" + artifactID
 }
 
 type pomProperties map[string]string

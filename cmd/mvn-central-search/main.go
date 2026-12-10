@@ -12,15 +12,16 @@ import (
 
 func main() {
 	query := flag.String("q", "", "initial search query")
-	var pomPath string
-	flag.StringVar(&pomPath, "p", "", "open a Maven POM file and list its dependencies")
-	flag.StringVar(&pomPath, "pom", "", "open a Maven POM file and list its dependencies")
+	var buildPath string
+	const fileHelp = "open a POM or Gradle build file and list its dependencies and plugins"
+	flag.StringVar(&buildPath, "f", "", fileHelp)
+	flag.StringVar(&buildPath, "file", "", fileHelp)
 	flag.Parse()
 
 	client := maven.NewClient()
 	model := ui.New(client, *query)
-	if pomPath != "" {
-		model = ui.NewWithPOM(client, *query, pomPath)
+	if buildPath != "" {
+		model = ui.NewWithBuildFile(client, *query, buildPath)
 	}
 
 	program := tea.NewProgram(model, tea.WithAltScreen())
