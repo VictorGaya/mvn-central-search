@@ -14,8 +14,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/vgaya/mvn-central-search/internal/clipboard"
-	"github.com/vgaya/mvn-central-search/internal/maven"
+	"github.com/VictorGaya/mvn-central-search/internal/clipboard"
+	"github.com/VictorGaya/mvn-central-search/internal/maven"
 )
 
 const pageSize = 20

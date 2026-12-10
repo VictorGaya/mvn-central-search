@@ -1,4 +1,4 @@
-module github.com/vgaya/mvn-central-search
+module github.com/VictorGaya/mvn-central-search
 
 go 1.27.4
 

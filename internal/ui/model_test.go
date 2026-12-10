@@ -10,7 +10,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/vgaya/mvn-central-search/internal/maven"
+	"github.com/VictorGaya/mvn-central-search/internal/maven"
 )
 
 func TestSearchAndDetailFlow(t *testing.T) {
